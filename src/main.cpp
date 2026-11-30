@@ -127,6 +127,7 @@
 
 // ---- Geofence ----
 #define MIN_FENCE_RADIUS_M 20      // GPS wanders 3-10 m; smaller fences give false alerts
+                                   // Upper bound is MAX_FENCE_RADIUS_M in geofence.h (1000 m)
 #define FENCE_HYSTERESIS_M 10      // once outside, must be this far back inside to count
 #define FENCE_CONFIRM_READINGS 3   // readings in a row (1 per second) before the side changes
 #define OUTSIDE_ALERT_REPEATS 3    // the "outside" alert is sent this many times, 1 s apart
@@ -961,7 +962,8 @@ class LedCallbacks : public BLECharacteristicCallbacks {
 };
 
 // Fence: "lat,lon,radius" (custom centre), "PHONE,radius" (centre follows the phone) or "OFF".
-// Invalid values, or a radius under MIN_FENCE_RADIUS_M, leave the fence unchanged.
+// Invalid values, a radius under MIN_FENCE_RADIUS_M, or a radius over MAX_FENCE_RADIUS_M
+// leave the fence unchanged.
 // Applies a fence written as text. Used by both the Fence and the JSON characteristic.
 bool applyFenceText(const char* text) {
   double lat, lon, radius = 0;

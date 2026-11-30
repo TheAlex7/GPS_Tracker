@@ -24,6 +24,15 @@ void test_parseFence_valid() {
   TEST_ASSERT_FLOAT_WITHIN(1e-6, -0.1246, lon);
   TEST_ASSERT_FLOAT_WITHIN(1e-6, 150, radius);
   TEST_ASSERT_TRUE(parseFence("51.5,-0.12,150\r\n", lat, lon, radius));   // trailing newline OK
+  TEST_ASSERT_TRUE(parseFence("51.5,-0.12,1000", lat, lon, radius));       // upper bound itself is accepted
+}
+
+void test_parseFence_rejects_oversized_or_nonfinite_radius() {
+  double lat, lon, radius = 1;
+  TEST_ASSERT_FALSE(parseFence("51.5,-0.12,1000.1", lat, lon, radius));
+  TEST_ASSERT_FALSE(parseFence("51.5,-0.12,inf", lat, lon, radius));
+  TEST_ASSERT_FALSE(parseFence("51.5,-0.12,nan", lat, lon, radius));
+  TEST_ASSERT_FALSE(parseFence("51.5,-0.12,-5", lat, lon, radius));
 }
 
 
@@ -42,6 +51,7 @@ int main() {
   RUN_TEST(test_distance_one_degree_of_latitude);
   RUN_TEST(test_distance_paris_to_london);
   RUN_TEST(test_parseFence_valid);
+  RUN_TEST(test_parseFence_rejects_oversized_or_nonfinite_radius);
   RUN_TEST(test_inside_and_outside);
 
   return UNITY_END();
