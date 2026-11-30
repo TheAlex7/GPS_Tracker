@@ -1,7 +1,7 @@
 /*
  * =====================================================================================
  *  GPS Tracker firmware  -  CS244P Group 9
- *  ESP32 + NEO-6M GPS + MPU6050 accelerometer + passive buzzer + OLED, talking BLE
+ *  ESP32 + GT-U7 GPS (NEO-6M compatible) + MPU6050 accelerometer + passive buzzer + OLED, talking BLE
  * =====================================================================================
  *
  * WHAT IT DOES
@@ -27,21 +27,35 @@
  *   ...0001       read/notify   latitude in decimal degrees ("--" before the first fix)
  *   ...0002       read/notify   longitude
  *   ...0003       read/notify   GPS status + satellites, e.g. "FIX SATS:7"
- *   ...0004       read/write    fence: "lat,lon,radius" | "PHONE,radius" | "OFF"
+ *   ...0004       read/write/   fence: "lat,lon,radius" | "PHONE,radius" | "OFF"; notifies the
+ *                 notify          fence in use after each change
  *   ...0005       read/notify   fence state: "INSIDE 12m", "OUTSIDE 220m", "NO FIX", ...
  *   ...0006       read/notify   alerts, e.g. "ALERT: OUTSIDE FENCE 220m (1/3)"
  *   ...0007       write         the phone's own position "lat,lon" (phone mode)
  *   ...0008       read/write/   find mode: write 1/0. While on, notifies every second:
  *                 notify          "ON 33.640512,-117.844301 FIX SATS:7"
  *   ...0009       read/notify   the newest log lines
+ *   ...000a       read/notify   "seq,uptime_s": +1 every second, for counting missed messages
+ *   ...000b       read/write/   JSON in the progress report's format. Notifies {"type":"loc",...}
+ *                 notify          every second and {"type":"alert",...} on each alert; accepts
+ *                                 {"type":"fence","lat":..,"lon":..,"rad":..} and
+ *                                 {"type":"alert","search":true|false}
  *   499306f5-...  read/write    board LED: write 1/0
+ *
+ * SECURITY
+ *   BLE_SECURITY 1 (default): every characteristic needs an encrypted, paired connection
+ *   (Secure Connections with bonding, "Just Works": no passkey). BLE_SECURITY 2 adds a passkey
+ *   (BLE_PASSKEY = 123456). Either way, a device that hasn't paired within 30 s is dropped.
+ *   Pair the laptop in Windows Bluetooth settings before running ble_bridge.py. Serial command
+ *   "clearbonds" forgets all paired devices. BLE_SECURITY 0 turns all of this off.
  *
  * GPS STATUS VALUES
  *   FIX      live position                 STALE    last fix is more than 3 s old
  *   LAST     no fix now; last position     NO FIX   no position since power-up
  *   SLEEP    GPS off on purpose (still)    OFFLINE  no data from the GPS module
  *
- * SERIAL MONITOR (115200 baud) COMMANDS:  log | clearlog | json on | json off
+ * SERIAL MONITOR (115200 baud) COMMANDS:  log | clearlog | json on | json off | gpsraw on | gpsraw off |
+ *                                        clearbonds
  *
  * HOW THE CODE RUNS
  *   loop() does quick jobs on every pass (buzzer timing, motion, GPS power, reading GPS
@@ -55,8 +69,10 @@
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLE2902.h>
+#include <BLESecurity.h>
 #include <Wire.h>
 #include <LittleFS.h>
+#include <esp_system.h>   // esp_reset_reason()
 #include "iot_display.h"  // OLED + board pins (IoTPins)
 #include "geofence.h"     // parseFence(), distanceMeters()
 
@@ -83,9 +99,21 @@
 #define MOTION_SAMPLE_MS 100     // read the accelerometer 10 times a second
 #define MOTION_THRESHOLD_G 0.08  // change from the resting reading that counts as motion
 #define STILL_TIMEOUT_MS 30000   // GPS sleeps after this long without motion
+#define GPS_SLEEP_METHOD 2       // 2 = stop GNSS: the module stays awake and always wakes again.
+                                 // 1 = backup mode: lowest current, but a NEO-6M may then only
+                                 //     wake on a reset or power cycle, not on serial data
 #define MPU_FAILS_BEFORE_RESET 5 // failed reads in a row before the sensor counts as lost
 #define MPU_RETRY_MS 2000        // while lost, try to recover it this often
 #define CPU_MHZ 80               // lowest clock that still runs BLE
+
+// ---- BLE security ----
+#define BLE_SECURITY 1            // 1 = encrypted, pairing without a passkey ("Just Works"); works
+                                  //     with Windows, but nothing protects the pairing moment itself
+                                  // 2 = pairing with passkey BLE_PASSKEY (iOS pairs; Windows' pairing
+                                  //     screen could not complete it with this ESP32)
+                                  // 0 = no pairing or encryption (anyone can connect)
+#define BLE_PASSKEY 123456        // 6-digit code a phone must enter to pair
+#define UNPAIRED_TIMEOUT_MS 30000 // a connection that hasn't paired by then is dropped
 
 // ---- Geofence ----
 #define MIN_FENCE_RADIUS_M 20      // GPS wanders 3-10 m; smaller fences give false alerts
@@ -112,6 +140,7 @@
 #define LOG_OLD_PATH "/log_old.txt"  // the log moves here when it reaches LOG_MAX_BYTES
 #define LOG_MAX_BYTES 65536
 #define LOG_RECENT_LINES 6           // newest lines readable over BLE
+#define HEARTBEAT_LOG_MS 600000      // a HEARTBEAT line goes in the log every 10 minutes
 
 // =====================================================================================
 //  2. BLE IDENTIFIERS
@@ -129,6 +158,8 @@
 #define PHONE_POS_UUID "83f10007-8ca4-4c09-bb11-7357ac492601"
 #define FIND_UUID "83f10008-8ca4-4c09-bb11-7357ac492601"
 #define LOG_UUID "83f10009-8ca4-4c09-bb11-7357ac492601"
+#define SEQ_UUID "83f1000a-8ca4-4c09-bb11-7357ac492601"
+#define JSON_UUID "83f1000b-8ca4-4c09-bb11-7357ac492601"
 
 // =====================================================================================
 //  3. SHARED STATE
@@ -138,7 +169,14 @@
 BLECharacteristic *ledChar, *latChar, *lonChar, *statusChar, *fenceChar, *fenceStateChar,
                   *alertChar, *phonePosChar, *findChar;
 BLECharacteristic* logChar = nullptr;  // null until BLE is set up (the log starts earlier)
+BLECharacteristic* seqChar;
+BLECharacteristic* jsonChar;            // JSON messages in the progress report's format
+uint32_t messageSeq = 0;               // +1 every second; lets a receiver count missed messages
 volatile bool bleConnected = false;    // set by the BLE task
+BLEServer* bleServer = nullptr;
+volatile bool bleAuthenticated = false;  // the connected device has paired (set by the BLE task)
+volatile uint16_t bleConnId = 0;         // ID of the current connection, to drop it if it doesn't pair
+volatile uint32_t bleConnectedAt = 0;
 
 // ---- GPS ----
 HardwareSerial gpsSerial(2);
@@ -151,6 +189,8 @@ double latitude = 0, longitude = 0;    // last valid position, decimal degrees
 int satellites = -1;                   // -1 = not known yet
 String gpsTime = "--:--:--";           // UTC time from the last GPS sentence
 uint32_t lastByte = 0, lastFix = 0, lastWakeSend = 0;
+uint32_t gpsSleptAt = 0, bytesWhileAsleep = 0;  // to check the GPS really went to sleep
+bool gpsSleepWarned = false;
 
 // ---- Motion (MPU6050) ----
 bool mpuOk = false, mpuBaseSet = false;
@@ -189,6 +229,7 @@ uint32_t beepChange = 0;
 // ---- Log / outputs ----
 bool logOk = false;                    // LittleFS mounted
 bool jsonOut = false;                  // "json on" / "json off"
+bool gpsRaw = false;                   // "gpsraw on" / "gpsraw off": print every GPS sentence
 bool oledOk = false;
 String recentLog[LOG_RECENT_LINES];
 int recentNext = 0, recentCount = 0;
@@ -211,6 +252,29 @@ String jsonString(const String& text) {
 
 String jsonNumberOrNull(bool valid, double value, int decimals) {
   return valid ? String(value, decimals) : String("null");
+}
+
+// Finds "key": in a small, flat JSON object and copies its value (a number, true/false, or a
+// string without its quotes) into out. False if the key isn't there.
+bool jsonField(const char* json, const char* key, char* out, size_t size) {
+  char pattern[24];
+  snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+  const char* p = strstr(json, pattern);
+  if (!p) return false;
+  p += strlen(pattern);
+  while (*p == ' ') p++;
+  if (*p != ':') return false;
+  p++;
+  while (*p == ' ') p++;
+  bool quoted = *p == '"';
+  if (quoted) p++;
+  size_t n = 0;
+  while (*p && n + 1 < size) {
+    if (quoted ? *p == '"' : (*p == ',' || *p == '}' || *p == ' ')) break;
+    out[n++] = *p++;
+  }
+  out[n] = '\0';
+  return n > 0;
 }
 
 // Accepts "1"/"ON" or "0"/"OFF" as text, or a single byte 1/0. False if it is neither.
@@ -295,7 +359,7 @@ void printLogFile(const char* path) {
   f.close();
 }
 
-// Commands typed into the serial monitor: log, clearlog, json on, json off.
+// Commands typed into the serial monitor: log, clearlog, json on/off, gpsraw on/off.
 void handleSerialCommands() {
   static String command;
   while (Serial.available() > 0) {
@@ -313,6 +377,22 @@ void handleSerialCommands() {
       LittleFS.remove(LOG_OLD_PATH);
       LittleFS.remove(LOG_PATH);
       Serial.println("Log cleared");
+    } else if (command == "gpsraw on") {
+      gpsRaw = true;
+      Serial.println("Raw GPS output on (OK = sentence accepted, BAD = failed its checksum)");
+    } else if (command == "gpsraw off") {
+      gpsRaw = false;
+      Serial.println("Raw GPS output off");
+    } else if (command == "clearbonds") {
+      // Forget every paired phone/laptop (bonds survive re-uploading the firmware).
+      int count = esp_ble_get_bond_device_num();
+      if (count > 0) {
+        esp_ble_bond_dev_t* list = (esp_ble_bond_dev_t*)malloc(sizeof(esp_ble_bond_dev_t) * count);
+        if (list && esp_ble_get_bond_device_list(&count, list) == ESP_OK)
+          for (int i = 0; i < count; i++) esp_ble_remove_bond_device(list[i].bd_addr);
+        free(list);
+      }
+      Serial.println("Removed " + String(count) + " paired device(s). Also remove the tracker on the phone/laptop.");
     } else if (command == "json on") {
       jsonOut = true;
       Serial.println("JSON output on");
@@ -419,6 +499,11 @@ void updateBuzzer(uint32_t now) {
   }
 }
 
+// GPS time as the progress report writes it ("18:38:05"), or null before the first time fix.
+String reportTime() {
+  return gpsTime[0] == '-' ? String("null") : jsonString(gpsTime.substring(0, 8));
+}
+
 // =====================================================================================
 //  8. ALERTS
 // =====================================================================================
@@ -429,6 +514,13 @@ void sendAlert(const String& alert, const char* event) {
   logEvent(alert);
   alertChar->setValue(alert.c_str());
   if (bleConnected) alertChar->notify();
+  // Progress report format: {"type":"alert","event":"exit","lat":..,"lon":..,"t":"hh:mm:ss"}
+  String reportAlert = "{\"type\":\"alert\",\"event\":" + jsonString(event) +
+                       ",\"lat\":" + jsonNumberOrNull(havePosition, latitude, 5) +
+                       ",\"lon\":" + jsonNumberOrNull(havePosition, longitude, 5) +
+                       ",\"t\":" + reportTime() + "}";
+  jsonChar->setValue(reportAlert.c_str());
+  if (bleConnected) jsonChar->notify();
   if (jsonOut)
     Serial.println("{\"type\":\"alert\",\"event\":" + jsonString(event) + ",\"msg\":" + jsonString(alert) +
                    ",\"lat\":" + jsonNumberOrNull(havePosition, latitude, 6) +
@@ -549,13 +641,20 @@ void parseGps(const String& text, uint32_t now) {
 void readGps() {
   while (gpsSerial.available() > 0) {
     char c = gpsSerial.read();
-    if (!gpsPowered) continue;  // ignore leftovers sent just before the GPS went to sleep
+    if (!gpsPowered) {
+      // Ignore it, but count anything sent well after the sleep command: a sleeping GPS is silent.
+      if (uint32_t(millis() - gpsSleptAt) > 2000) bytesWhileAsleep++;
+      continue;
+    }
     gotByte = true;
     lastByte = millis();
     if (c == '$') {
       gpsLine = "$";
     } else if (c == '\n') {
-      if (gpsLine != "") parseGps(gpsLine, lastByte);
+      if (gpsLine != "") {
+        if (gpsRaw) Serial.println(String(goodChecksum(gpsLine) ? "GPS OK  " : "GPS BAD ") + gpsLine);
+        parseGps(gpsLine, lastByte);
+      }
       gpsLine = "";
     } else if (c != '\r' && gpsLine != "") {
       if (gpsLine.length() >= 120) gpsLine = "";  // too long to be real: drop it
@@ -587,14 +686,26 @@ void ubxSend(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
   gpsSerial.write(ckB);
 }
 
-// UBX-RXM-PMREQ: backup mode with no time limit; the NEO-6M wakes on activity on its RX line.
+// Method 2 (default), UBX-CFG-RST "controlled GNSS stop": the satellite receiver stops but the
+//   module stays awake and listening, so "start GNSS" always brings it back.
+// Method 1, UBX-RXM-PMREQ backup mode: lowest current, but on the NEO-6M generation it may only
+//   end with a reset, the EXTINT pin or a power cycle, so serial data may not wake it.
 void gpsSleep() {
-  const uint8_t payload[8] = {0, 0, 0, 0, 0x02, 0, 0, 0};  // duration 0 = until woken; flags = backup
-  ubxSend(0x02, 0x41, payload, sizeof(payload));
+  if (GPS_SLEEP_METHOD == 2) {
+    const uint8_t payload[4] = {0, 0, 0x08, 0};  // keep saved data (hot start); 0x08 = stop GNSS
+    ubxSend(0x06, 0x04, payload, sizeof(payload));
+  } else {
+    const uint8_t payload[8] = {0, 0, 0, 0, 0x02, 0, 0, 0};  // duration 0 = until woken; flags = backup
+    ubxSend(0x02, 0x41, payload, sizeof(payload));
+  }
 }
 
-void gpsWakeBytes() {
-  for (int i = 0; i < 8; i++) gpsSerial.write(0xFF);
+void gpsWake() {
+  for (int i = 0; i < 8; i++) gpsSerial.write(0xFF);  // any activity on its RX line wakes method 1
+  if (GPS_SLEEP_METHOD == 2) {
+    const uint8_t payload[4] = {0, 0, 0x09, 0};  // 0x09 = start GNSS
+    ubxSend(0x06, 0x04, payload, sizeof(payload));
+  }
 }
 
 // GPS off after STILL_TIMEOUT_MS without motion; back on at the first motion or in find mode.
@@ -604,18 +715,26 @@ void updateGpsPower(uint32_t now) {
   if (gpsPowered && still && !finding) {
     gpsSleep();
     gpsPowered = false;
+    gpsSleptAt = now;
+    bytesWhileAsleep = 0;
+    gpsSleepWarned = false;
     haveFix = false;  // the next live coordinates must come from a fresh fix
     gpsLine = "";
     logEvent("GPS OFF (no motion)");
   } else if (!gpsPowered && (!still || finding)) {
-    gpsWakeBytes();
+    gpsWake();
     gpsPowered = true;
     haveFix = false;
     lastByte = now;   // give it time to start talking before calling it OFFLINE
     lastWakeSend = now;
     logEvent(finding ? "GPS ON (find mode)" : "GPS ON (motion)");
+  } else if (!gpsPowered && GPS_SLEEP_METHOD == 1 && !gpsSleepWarned && bytesWhileAsleep > 100) {
+    // Still sending NMEA after the sleep command: this module ignored it (or woke straight up).
+    gpsSleepWarned = true;
+    logEvent("WARNING: GPS still sending while asleep - it ignored the sleep command. "
+             "Try GPS_SLEEP_METHOD 2");
   } else if (gpsPowered && uint32_t(now - lastByte) > 2000 && uint32_t(now - lastWakeSend) > 1000) {
-    gpsWakeBytes();   // silent while it should be on: nudge it again in case it is still asleep
+    gpsWake();   // silent while it should be on: nudge it again in case it is still asleep
     lastWakeSend = now;
   }
 }
@@ -637,12 +756,16 @@ void i2cBusRecover() {
     digitalWrite(MPU_SCL, HIGH);
     delayMicroseconds(5);
   }
+  // STOP condition: with the clock low, pull data low; raise the clock; then raise data
+  // while the clock is high. Each step is held 5 us (half a clock cycle at 100 kHz).
   pinMode(MPU_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(MPU_SCL, LOW);
+  delayMicroseconds(5);
   digitalWrite(MPU_SDA, LOW);
   delayMicroseconds(5);
   digitalWrite(MPU_SCL, HIGH);
   delayMicroseconds(5);
-  digitalWrite(MPU_SDA, HIGH);
+  digitalWrite(MPU_SDA, HIGH);  // data rising while clock is high = STOP
   delayMicroseconds(5);
 }
 
@@ -723,12 +846,27 @@ void updateMotion(uint32_t now) {
 // =====================================================================================
 
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer*) override {
+  void onConnect(BLEServer*, esp_ble_gatts_cb_param_t* param) override {
+    bleConnId = param->connect.conn_id;
+    bleConnectedAt = millis();
+    bleAuthenticated = false;
     bleConnected = true;
   }
   void onDisconnect(BLEServer*) override {
     bleConnected = false;
     BLEDevice::startAdvertising();  // let a phone connect again
+  }
+};
+
+// Pairing: the phone must enter BLE_PASSKEY. Secure Connections with passkey (MITM protection)
+// and bonding, so a paired phone reconnects without the code.
+class SecurityCallbacks : public BLESecurityCallbacks {
+  uint32_t onPassKeyRequest() override { return BLE_PASSKEY; }
+  void onPassKeyNotify(uint32_t) override {}
+  bool onConfirmPIN(uint32_t) override { return true; }
+  bool onSecurityRequest() override { return true; }
+  void onAuthenticationComplete(esp_ble_auth_cmpl_t result) override {
+    bleAuthenticated = result.success;  // false = wrong code or pairing cancelled
   }
 };
 
@@ -744,46 +882,50 @@ class LedCallbacks : public BLECharacteristicCallbacks {
 
 // Fence: "lat,lon,radius" (custom centre), "PHONE,radius" (centre follows the phone) or "OFF".
 // Invalid values, or a radius under MIN_FENCE_RADIUS_M, leave the fence unchanged.
+// Applies a fence written as text. Used by both the Fence and the JSON characteristic.
+bool applyFenceText(const char* text) {
+  double lat, lon, radius = 0;
+  FenceMode mode = FENCE_OFF;
+  bool ok;
+  if (strcmp(text, "OFF") == 0) {
+    ok = true;
+  } else if (strncmp(text, "PHONE,", 6) == 0) {
+    // Reuse parseFence's radius checks so both modes accept the same radii.
+    char check[80];
+    snprintf(check, sizeof(check), "0,0,%s", text + 6);
+    ok = parseFence(check, lat, lon, radius);
+    mode = FENCE_PHONE;
+  } else {
+    ok = parseFence(text, lat, lon, radius);
+    mode = FENCE_CUSTOM;
+  }
+  if (ok && mode != FENCE_OFF && radius < MIN_FENCE_RADIUS_M) ok = false;
+  if (ok) {
+    portENTER_CRITICAL(&fenceMux);
+    fenceMode = mode;
+    if (mode == FENCE_CUSTOM) {
+      fenceLat = lat;
+      fenceLon = lon;
+    }
+    fenceRadius = mode == FENCE_OFF ? 0 : radius;
+    fenceVersion++;
+    portEXIT_CRITICAL(&fenceMux);
+  }
+  // Reading the Fence characteristic always shows the fence in use.
+  // (Only the BLE task writes the fence settings, so reading them here needs no lock.)
+  String shown = "NOT SET";
+  if (fenceMode == FENCE_CUSTOM)
+    shown = String(fenceLat, 6) + "," + String(fenceLon, 6) + "," + String(fenceRadius, 0);
+  else if (fenceMode == FENCE_PHONE)
+    shown = "PHONE," + String(fenceRadius, 0);
+  fenceChar->setValue(shown.c_str());
+  return ok;
+}
+
 class FenceCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
     char text[64];
-    if (bleText(c, text, sizeof(text))) {
-      double lat, lon, radius = 0;
-      FenceMode mode = FENCE_OFF;
-      bool ok;
-      if (strcmp(text, "OFF") == 0) {
-        ok = true;
-      } else if (strncmp(text, "PHONE,", 6) == 0) {
-        // Reuse parseFence's radius checks so both modes accept the same radii.
-        char check[80];
-        snprintf(check, sizeof(check), "0,0,%s", text + 6);
-        ok = parseFence(check, lat, lon, radius);
-        mode = FENCE_PHONE;
-      } else {
-        ok = parseFence(text, lat, lon, radius);
-        mode = FENCE_CUSTOM;
-      }
-      if (ok && mode != FENCE_OFF && radius < MIN_FENCE_RADIUS_M) ok = false;
-      if (ok) {
-        portENTER_CRITICAL(&fenceMux);
-        fenceMode = mode;
-        if (mode == FENCE_CUSTOM) {
-          fenceLat = lat;
-          fenceLon = lon;
-        }
-        fenceRadius = mode == FENCE_OFF ? 0 : radius;
-        fenceVersion++;
-        portEXIT_CRITICAL(&fenceMux);
-      }
-    }
-    // Reading the characteristic always shows the fence in use.
-    // (Only this task writes the fence settings, so reading them here needs no lock.)
-    String shown = "NOT SET";
-    if (fenceMode == FENCE_CUSTOM)
-      shown = String(fenceLat, 6) + "," + String(fenceLon, 6) + "," + String(fenceRadius, 0);
-    else if (fenceMode == FENCE_PHONE)
-      shown = "PHONE," + String(fenceRadius, 0);
-    c->setValue(shown.c_str());
+    if (bleText(c, text, sizeof(text))) applyFenceText(text);
   }
 };
 
@@ -804,18 +946,66 @@ class PhonePosCallbacks : public BLECharacteristicCallbacks {
 };
 
 // Find mode: "1"/"ON" starts it (or restarts its 2-minute timer), "0"/"OFF" stops it.
+void setFindMode(bool on) {
+  uint32_t t = millis();
+  portENTER_CRITICAL(&findMux);
+  findMode = on;
+  if (on) findStart = t;
+  portEXIT_CRITICAL(&findMux);
+  findChar->setValue(on ? "ON" : "OFF");
+}
+
 class FindCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
     bool on;
-    if (!parseOnOff(c->getValue(), on)) return;
-    uint32_t t = millis();
-    portENTER_CRITICAL(&findMux);
-    findMode = on;
-    if (on) findStart = t;
-    portEXIT_CRITICAL(&findMux);
-    c->setValue(on ? "ON" : "OFF");
+    if (parseOnOff(c->getValue(), on)) setFindMode(on);
   }
 };
+
+// JSON from the phone, in the progress report's format:
+//   {"type":"fence","lat":33.6405,"lon":-117.8443,"rad":50}   custom fence
+//   {"type":"fence","phone":true,"rad":50}                      phone mode (extra)
+//   {"type":"fence","off":true}                                 no fence (extra)
+//   {"type":"alert","search":true}  /  {"type":"alert","search":false}   find-by-buzz on / off
+class JsonCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    char json[160], type[16], a[24], b[24], rad[16];
+    if (!bleText(c, json, sizeof(json)) || !jsonField(json, "type", type, sizeof(type))) return;
+    if (strcmp(type, "fence") == 0) {
+      char text[64];
+      if (jsonField(json, "off", a, sizeof(a)) && strcmp(a, "true") == 0) {
+        applyFenceText("OFF");
+      } else if (!jsonField(json, "rad", rad, sizeof(rad))) {
+        return;
+      } else if (jsonField(json, "phone", a, sizeof(a)) && strcmp(a, "true") == 0) {
+        snprintf(text, sizeof(text), "PHONE,%s", rad);
+        applyFenceText(text);
+      } else if (jsonField(json, "lat", a, sizeof(a)) && jsonField(json, "lon", b, sizeof(b))) {
+        snprintf(text, sizeof(text), "%s,%s,%s", a, b, rad);
+        applyFenceText(text);
+      }
+    } else if (strcmp(type, "alert") == 0 && jsonField(json, "search", a, sizeof(a))) {
+      if (strcmp(a, "true") == 0) setFindMode(true);
+      else if (strcmp(a, "false") == 0) setFindMode(false);
+    }
+  }
+};
+
+// Why the ESP32 last restarted; anything other than POWER_ON / SOFTWARE points to a fault.
+const char* resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "POWER_ON";
+    case ESP_RST_SW:        return "SOFTWARE";
+    case ESP_RST_PANIC:     return "CRASH";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "WATCHDOG";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT (supply voltage dropped)";
+    case ESP_RST_DEEPSLEEP: return "DEEP_SLEEP";
+    case ESP_RST_EXT:       return "RESET_PIN";
+    default:                return "OTHER";
+  }
+}
 
 // =====================================================================================
 // 13. SETUP
@@ -825,12 +1015,24 @@ const uint32_t READ = BLECharacteristic::PROPERTY_READ;
 const uint32_t WRITE = BLECharacteristic::PROPERTY_WRITE;
 const uint32_t NOTIFY = BLECharacteristic::PROPERTY_NOTIFY;
 
+esp_gatt_perm_t securePermissions() {
+  if (BLE_SECURITY >= 2) return ESP_GATT_PERM_READ_ENC_MITM | ESP_GATT_PERM_WRITE_ENC_MITM;
+  return ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED;
+}
+
 // Creates a characteristic with a label, a start value and (for notify) the 2902 descriptor.
 BLECharacteristic* addCharacteristic(BLEService* service, const char* uuid, uint32_t properties,
                                      const char* label, const char* value,
                                      BLECharacteristicCallbacks* callbacks = nullptr) {
   BLECharacteristic* c = service->createCharacteristic(uuid, properties);
-  if (properties & NOTIFY) c->addDescriptor(new BLE2902());
+  // With BLE_SECURITY, only a paired device on an encrypted link may read or write it
+  // (level 2 also requires that the pairing used the passkey).
+  if (BLE_SECURITY > 0) c->setAccessPermissions(securePermissions());
+  if (properties & NOTIFY) {
+    BLE2902* cccd = new BLE2902();  // the "turn notifications on" switch needs pairing too
+    if (BLE_SECURITY > 0) cccd->setAccessPermissions(securePermissions());
+    c->addDescriptor(cccd);
+  }
   if (callbacks) c->setCallbacks(callbacks);
   c->setValue(value);
   addLabel(c, label);
@@ -839,16 +1041,34 @@ BLECharacteristic* addCharacteristic(BLEService* service, const char* uuid, uint
 
 void setupBle() {
   BLEDevice::init(DEVICE_NAME);
-  BLEServer* server = BLEDevice::createServer();
-  server->setCallbacks(new ServerCallbacks());
-  // 38 handles are used (2 per characteristic + 1 per descriptor); 48 leaves room to grow.
-  BLEService* service = server->createService(BLEUUID(SERVICE_UUID), 48);
+  BLEDevice::setMTU(185);  // room for a whole JSON message in one notification (phones agree up to ~185)
+  if (BLE_SECURITY > 0) {
+    // The phone or laptop starts pairing when it first touches a protected characteristic (or
+    // from Windows "Add device"); the tracker doesn't start it, so the two don't clash.
+    BLEDevice::setSecurityCallbacks(new SecurityCallbacks());
+    BLESecurity* security = new BLESecurity();
+    if (BLE_SECURITY >= 2) {
+      security->setStaticPIN(BLE_PASSKEY);
+      security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_MITM_BOND);  // Secure Connections + passkey + bonding
+      security->setCapability(ESP_IO_CAP_OUT);                        // "displays" a passkey: the other side types it
+    } else {
+      security->setAuthenticationMode(ESP_LE_AUTH_REQ_SC_BOND);       // Secure Connections + bonding, no passkey
+      security->setCapability(ESP_IO_CAP_NONE);
+    }
+    security->setKeySize(16);
+    security->setInitEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+    security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
+  }
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new ServerCallbacks());
+  // 46 handles are used (2 per characteristic + 1 per descriptor); 48 is the limit set here.
+  BLEService* service = bleServer->createService(BLEUUID(SERVICE_UUID), 48);
 
   ledChar        = addCharacteristic(service, LED_UUID, READ | WRITE, "LED (write 1/0)", "OFF", new LedCallbacks());
   latChar        = addCharacteristic(service, LAT_UUID, READ | NOTIFY, "Latitude", "--");
   lonChar        = addCharacteristic(service, LON_UUID, READ | NOTIFY, "Longitude", "--");
   statusChar     = addCharacteristic(service, STATUS_UUID, READ | NOTIFY, "GPS status", "OFFLINE SATS:?");
-  fenceChar      = addCharacteristic(service, FENCE_CONFIG_UUID, READ | WRITE,
+  fenceChar      = addCharacteristic(service, FENCE_CONFIG_UUID, READ | WRITE | NOTIFY,
                                      "Fence: lat,lon,radius | PHONE,radius | OFF", "NOT SET", new FenceCallbacks());
   fenceStateChar = addCharacteristic(service, FENCE_STATE_UUID, READ | NOTIFY, "Fence state", "NOT SET");
   alertChar      = addCharacteristic(service, ALERT_UUID, READ | NOTIFY, "Alerts", "NONE");
@@ -857,6 +1077,9 @@ void setupBle() {
   findChar       = addCharacteristic(service, FIND_UUID, READ | WRITE | NOTIFY, "Find-by-buzz (write 1/0)", "OFF",
                                      new FindCallbacks());
   logChar        = addCharacteristic(service, LOG_UUID, READ | NOTIFY, "Recent log", "");
+  seqChar        = addCharacteristic(service, SEQ_UUID, READ | NOTIFY, "Message seq,uptime_s", "0,0");
+  jsonChar       = addCharacteristic(service, JSON_UUID, READ | WRITE | NOTIFY, "JSON messages (report format)", "",
+                                     new JsonCallbacks());
   service->start();
 
   BLEAdvertising* adv = BLEDevice::getAdvertising();
@@ -881,7 +1104,7 @@ void setup() {
 
   logOk = LittleFS.begin(true);  // true = format the flash area the first time
   if (!logOk) Serial.println("LittleFS failed - events go to the serial monitor only");
-  logEvent("BOOT");
+  logEvent(String("BOOT (reset reason: ") + resetReasonText() + ")");
 
   mpuOk = mpuBegin();
   logEvent(mpuOk ? "MPU6050 ok" : "MPU6050 NOT FOUND - GPS will stay on");
@@ -980,6 +1203,7 @@ FenceView updateFence(const String& status) {
       logEvent("FENCE SET PHONE r=" + String(view.radius, 0) + "m");
     else
       logEvent("FENCE OFF");
+    if (bleConnected) fenceChar->notify();  // confirms the change to the phone
   }
 
   bool phoneFresh = phoneSet && uint32_t(millis() - phoneTime) <= PHONE_POS_MAX_AGE_MS;
@@ -1016,6 +1240,21 @@ void checkConnection(uint32_t now, FenceMode mode) {
     sendAlert("ALERT: PHONE OUT OF RANGE", "phone_lost");
     startBeeps(3);
   }
+
+  // Pairing: log it, and drop a connection that hasn't paired within UNPAIRED_TIMEOUT_MS so a
+  // stranger can't hold the tracker's only connection.
+  static bool wasAuthenticated = false;
+  bool authenticated = connected && bleAuthenticated;
+  if (authenticated != wasAuthenticated) {
+    wasAuthenticated = authenticated;
+    if (authenticated) logEvent("BLE PAIRED");
+  }
+  if (BLE_SECURITY > 0 && connected && !bleAuthenticated &&
+      uint32_t(millis() - bleConnectedAt) > UNPAIRED_TIMEOUT_MS) {
+    logEvent("Dropped a connection that did not pair within " + String(UNPAIRED_TIMEOUT_MS / 1000) + " s");
+    bleConnectedAt = millis();  // don't repeat while the disconnect goes through
+    bleServer->disconnect(bleConnId);
+  }
 }
 
 // GPS silent while it should be on: alert once, beep, and keep restarting its serial port.
@@ -1038,7 +1277,7 @@ void checkGpsOffline(uint32_t now, const String& status) {
     logEvent("GPS restart attempt");
     gpsSerial.end();
     gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-    gpsWakeBytes();
+    gpsWake();
   }
   if (!offline && wasOffline) {
     wasOffline = false;
@@ -1051,6 +1290,23 @@ void checkGpsOffline(uint32_t now, const String& status) {
 
 // Sends this second's state everywhere: serial, JSON, OLED and BLE.
 void publish(String status, const FenceView& fence, bool finding) {
+  // Sequence number + uptime, notified first so a receiver can tag this second's messages
+  // and count any it missed (e.g. during the 72-hour reliability test).
+  messageSeq++;
+  uint32_t uptime = millis() / 1000;
+  seqChar->setValue((String(messageSeq) + "," + String(uptime)).c_str());
+  if (bleConnected) seqChar->notify();
+
+  // A HEARTBEAT in the flash log every 10 minutes, so the log shows the device was alive
+  // (and roughly when it stopped) even when nothing else happens.
+  static uint32_t lastHeartbeat = 0;
+  if (uint32_t(millis() - lastHeartbeat) >= HEARTBEAT_LOG_MS) {
+    lastHeartbeat = millis();
+    logEvent("HEARTBEAT seq=" + String(messageSeq) + " status=" + status + " sats=" +
+             (satellites < 0 ? String("?") : String(satellites)) + " fence=" + fence.text +
+             " ble=" + (bleConnected ? "yes" : "no"));
+  }
+
   // Status changes on the serial monitor (SLEEP, LAST, FIX, ...).
   static String lastStatusPrinted = "";
   if (status != lastStatusPrinted) {
@@ -1060,7 +1316,8 @@ void publish(String status, const FenceView& fence, bool finding) {
 
   if (jsonOut) {
     String modeName = fence.mode == FENCE_CUSTOM ? "custom" : fence.mode == FENCE_PHONE ? "phone" : "off";
-    Serial.println("{\"type\":\"loc\",\"lat\":" + jsonNumberOrNull(havePosition, latitude, 6) +
+    Serial.println("{\"type\":\"loc\",\"seq\":" + String(messageSeq) + ",\"uptime\":" + String(uptime) +
+                   ",\"lat\":" + jsonNumberOrNull(havePosition, latitude, 6) +
                    ",\"lon\":" + jsonNumberOrNull(havePosition, longitude, 6) +
                    ",\"sats\":" + (satellites < 0 ? String("null") : String(satellites)) +
                    ",\"status\":" + jsonString(status) + ",\"fence\":" + jsonString(fence.text) +
@@ -1099,6 +1356,14 @@ void publish(String status, const FenceView& fence, bool finding) {
     findChar->setValue(findValue.c_str());
     if (bleConnected) findChar->notify();
   }
+
+  // Progress report format: {"type":"loc","lat":49.26123,"lon":-123.24987,"sats":7,"t":"18:38:05"}
+  String reportLoc = "{\"type\":\"loc\",\"lat\":" + jsonNumberOrNull(havePosition, latitude, 5) +
+                     ",\"lon\":" + jsonNumberOrNull(havePosition, longitude, 5) +
+                     ",\"sats\":" + (satellites < 0 ? String("null") : String(satellites)) +
+                     ",\"t\":" + reportTime() + "}";
+  jsonChar->setValue(reportLoc.c_str());
+  if (bleConnected) jsonChar->notify();
 }
 
 // =====================================================================================
