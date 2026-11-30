@@ -13,8 +13,7 @@ Team: Alex Lopez, Areeba Rashid, Arthur Wei
                                        │
    MPU6050 accelerometer ────I2C────> ESP32 ──BLE──> phone (nRF Connect)
                                        │      └────> laptop: ble_bridge.py ──UDP──> Node-RED map
-   passive buzzer <──PWM───────────────┤
-   OLED display  <──SPI────────────────┘
+   passive buzzer <──PWM───────────────┘
 ```
 
 **Features**
@@ -26,7 +25,7 @@ Team: Alex Lopez, Areeba Rashid, Arthur Wei
 
   Leaving the fence sends an alert 3 times and buzzes for about 3 s. Coming back sends `BACK INSIDE`.
 - **Find-by-buzz.** The phone switches it on. The tracker buzzes in a repeating pattern and sends its position every second until switched off, or for at most 2 minutes.
-- **Power saving.** After 30 s with no motion (from the MPU6050), the GPS is put to sleep with a u-blox command and the last position is kept. The first motion wakes it, and live coordinates resume once there's a fresh fix. The CPU runs at 80 MHz.
+- **Power saving.** After 30 s with no motion (from the MPU6050), the GPS is put to sleep with a u-blox command and the last position is kept. The first motion wakes it, and live coordinates resume once there's a fresh fix. While moving, the GPS naps 10 s between fixes (20, 40, then 60 s after searches that found no fix), but stays on in find mode and while a fence crossing is being confirmed. The MPU6050 runs in its low-power cycle mode with the gyro off, BLE advertises every 0.5–1 s, and the CPU runs at 80 MHz.
 - **Edge-case handling:**
   - a 10 m buffer zone and 3-reading confirmation at the fence edge
   - a 20 m minimum radius
@@ -46,7 +45,7 @@ gps-tracker/
 ├── firmware/
 │   ├── main.cpp            # all tracker firmware (see the header comment for a full overview)
 │   ├── geofence.h          # parseFence() and distanceMeters()
-│   └── iot_display.h       # OLED helpers and board pin numbers (IoTPins)
+│   └── iot_pins.h          # board pin numbers (IoTPins)
 ├── nodered/
 │   ├── ble_bridge.py       # Windows/macOS/Linux BLE <-> Node-RED bridge (Python + bleak)
 │   └── tracker_flow.json   # importable Node-RED flow: map, alerts, log, command buttons
@@ -73,12 +72,11 @@ gps-tracker/
 
 | Component | Purpose | Notes |
 |---|---|---|
-| ESP32 dev board | Main controller, BLE radio | Board with OLED and LED; pins in `iot_display.h` |
+| ESP32 dev board | Main controller, BLE radio | Board LED and pin numbers in `iot_pins.h` |
 | u-blox NEO-6M GPS module | Position | 9600 baud NMEA; slept/woken over its serial line |
 | MPU6050 (GY-521) | Motion detection | I2C address 0x68 (0x69 if AD0 is high) |
 | Passive buzzer | Alerts, find-by-buzz | Driven with PWM at 400 Hz |
-| OLED display (SPI) | Status on the device | Optional; the firmware runs without it |
-| Battery, ~3000 mAh | Power | Value used in the power budget |
+| Battery, 6000 mAh (2 × 3000 mAh in parallel) | Power | Value used in the power budget |
 | *Recommended:* NPN transistor (2N2222) + 1 kΩ resistor, 100 µF + 0.1 µF capacitors | Drive the buzzer and steady the supply | Stops buzzer noise from disrupting the I2C bus |
 
 ### Wiring
@@ -117,7 +115,7 @@ Keep the buzzer wires away from SDA/SCL, and keep the I2C wires short.
 ## Build and deploy the firmware
 
 ### Arduino IDE
-1. Create a sketch folder named `gps_tracker`. Copy `main.cpp` into it as `gps_tracker.ino`, and put `geofence.h` and `iot_display.h` beside it.
+1. Create a sketch folder named `gps_tracker`. Copy `main.cpp` into it as `gps_tracker.ino`, and put `geofence.h` and `iot_pins.h` beside it.
 2. Select **Tools → Board → ESP32 Dev Module** and the right **Port**.
 3. Click **Upload**.
 4. Open **Serial Monitor** at **115200 baud**.
@@ -147,6 +145,8 @@ All settings are `#define`s in section 1 of `main.cpp`. The ones you're most lik
 | Setting | Default | Meaning |
 |---|---|---|
 | `STILL_TIMEOUT_MS` | 30000 | Time without motion before the GPS sleeps |
+| `GPS_NAP_MS` / `GPS_NAP_MAX_MS` | 10000 / 60000 | While moving: nap between fixes, and the longest nap after failed searches |
+| `GPS_MAX_SEARCH_MS` | 30000 | While moving: give up on a fix after this and nap |
 | `MOTION_THRESHOLD_G` | 0.08 | Raise it if the tracker never sleeps; lower it if it misses gentle movement |
 | `MIN_FENCE_RADIUS_M` | 20 | Smallest fence radius accepted |
 | `FENCE_HYSTERESIS_M` | 10 | Buffer zone at the fence edge |
@@ -183,6 +183,7 @@ The full UUIDs follow the pattern `83f1000N-8ca4-4c09-bb11-7357ac492601`.
 - `LAST`: no fix now, showing the last position
 - `NO FIX`: no position since power-up
 - `SLEEP`: GPS off on purpose because the tracker isn't moving
+- `NAP`: GPS off between fixes while moving, showing the last position
 - `OFFLINE`: no data from the GPS
 
 The tracker accepts **one BLE connection at a time**: either nRF Connect or the Node-RED bridge.
@@ -199,7 +200,7 @@ The tracker accepts **one BLE connection at a time**: either nRF Connect or the 
 ## Testing
 
 ### 1. Basic BLE (nRF Connect)
-1. Wait for `FIX` on the OLED or serial monitor. Go outside or near a window.
+1. Wait for `FIX` on the serial monitor. Go outside or near a window.
 2. In nRF Connect, connect to `IoT-T09-GPS` and turn on notifications for `…0001`, `…0002`, `…0003`, `…0005` and `…0006`.
 3. Latitude and longitude should update every second.
 
@@ -227,12 +228,13 @@ Use your current coordinates as `LAT,LON`. Adding `0.002` to the latitude moves 
 
 ### 4. Find-by-buzz
 1. Turn on notifications for `…0008` and write `1`.
-2. You should get a 0.7 s on / 0.3 s off buzz, `FIND` on the OLED, and `ON lat,lon …` every second.
+2. You should get a 0.7 s on / 0.3 s off buzz and `ON lat,lon …` every second. The GPS stays on (no `NAP`) while find mode is on.
 3. Write `0` to stop, or wait 2 minutes for it to stop by itself (it notifies `OFF`).
 
 ### 5. Power saving
 1. Leave the tracker untouched for 30 s. You should see `GPS OFF (no motion)` and `STATUS: SLEEP`, and the GPS LED should stop blinking.
 2. Pick it up. You should see `GPS ON (motion)`, then `STATUS: LAST`, then `STATUS: FIX`.
+3. Keep it moving. Every few seconds you should see `STATUS: NAP` for about 10 s, then `FIX` again.
 
 ### 6. GPS offline
 1. Unplug the GPS TX wire. After 5 s you'll see `STATUS: OFFLINE`.
