@@ -18,6 +18,7 @@ Run:            python ble_bridge.py
       find 1   find 0
       phone 33.6405,-117.8443
       led 1    led 0
+      sim 33.6405,-117.8443   sim off      (demo: fake GPS position)
 """
 
 import asyncio
@@ -219,6 +220,22 @@ async def read_fence_config(client):
 
 async def handle_command(client, command):
     name, _, argument = command.partition(" ")
+    if name.lower() == "sim":  # demo GPS: "sim 33.6405,-117.8443" or "sim off"
+        argument = argument.strip()
+        if argument.lower() == "off":
+            payload = {"type": "sim", "off": True}
+        else:
+            try:
+                lat, lon = (float(part) for part in argument.split(","))
+            except ValueError:
+                print("Use: sim lat,lon  or  sim off")
+                send({"type": "bridge", "error": "bad sim command", "command": command})
+                return
+            payload = {"type": "sim", "lat": lat, "lon": lon}
+        await client.write_gatt_char(JSON_UUID, json.dumps(payload).encode("utf-8"), response=True)
+        print("Sent:", command)
+        send({"type": "bridge", "sent": command})
+        return
     target = COMMAND_TARGETS.get(name.lower())
     if target is None or not argument:
         print("Unknown command:", command)
