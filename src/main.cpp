@@ -56,7 +56,7 @@
  *   SLEEP    GPS off on purpose (still)    OFFLINE  no data from the GPS module
  *   NAP      GPS off between fixes while moving
  *
- * SERIAL MONITOR (115200 baud) COMMANDS:  log | clearlog | json on | json off | gpsraw on | gpsraw off |
+ * SERIAL MONITOR (115200 baud) COMMANDS:  log | clearlog | json on | json off | gpsraw on | gpsraw off | sim lat,lon | sim off |
  *                                        clearbonds
  *
  * HOW THE CODE RUNS
@@ -97,6 +97,15 @@
 #define GPS_OFFLINE_ALERT_MS 10000  // OFFLINE this long (while it should be on) = alert
 #define GPS_RESTART_MS 30000     // while OFFLINE, restart the GPS serial port this often
 
+// ---- Demo: simulated GPS position (for indoors, where the GPS cannot get a fix) ----
+// 1 = start with the fake position below; 0 = real GPS. Either way it can be switched at run time:
+//   serial "sim 33.6405,-117.8443" / "sim off", Node-RED "sim lat,lon" / "sim off",
+//   or BLE JSON {"type":"sim","lat":..,"lon":..} / {"type":"sim","off":true}.
+// While on, the real GPS is ignored and status shows FIX. Every change is logged as "SIM GPS ...".
+#define DEMO_FAKE_GPS 0
+#define DEMO_LAT 33.6405
+#define DEMO_LON -117.8443
+
 // ---- Motion / power saving ----
 #define MPU_ADDR 0x68            // 0x69 if the MPU6050 board's AD0 pin is pulled high
 #define MOTION_SAMPLE_MS 100     // read the accelerometer 10 times a second
@@ -117,11 +126,12 @@
                                  //   Keep it short: the GPS sends ~1 byte/ms into a 256-byte buffer
 
 // ---- BLE security ----
-#define BLE_SECURITY 1            // 1 = encrypted, pairing without a passkey ("Just Works"); works
-                                  //     with Windows, but nothing protects the pairing moment itself
+#define BLE_SECURITY 1            // 1 = encrypted, pairing without a passkey ("Just Works"); nothing
+                                  //     protects the pairing moment itself
+                                  // 0 = no pairing or encryption (anyone can connect); set
+                                  //     ble_bridge.py's TRACKER_REQUIRES_PAIRING = False to match
                                   // 2 = pairing with passkey BLE_PASSKEY (iOS pairs; Windows' pairing
                                   //     screen could not complete it with this ESP32)
-                                  // 0 = no pairing or encryption (anyone can connect)
 #define BLE_PASSKEY 123456        // 6-digit code a phone must enter to pair
 #define UNPAIRED_TIMEOUT_MS 30000 // a connection that hasn't paired by then is dropped
 
@@ -243,6 +253,13 @@ uint32_t fenceSeenVersion = 0;         // last fence version loop() has acted on
 
 // ---- Find mode (written by the BLE task, read by loop(); guarded by findMux) ----
 portMUX_TYPE findMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Simulated GPS (demo). Set by serial/BLE, applied by loop() in updateSim().
+portMUX_TYPE simMux = portMUX_INITIALIZER_UNLOCKED;
+bool simRequestOn = DEMO_FAKE_GPS;
+double simRequestLat = DEMO_LAT, simRequestLon = DEMO_LON;
+bool simGps = false;                   // loop()'s copy: true while the fake position is used
+double simLat = 0, simLon = 0;
 bool findMode = false;
 uint32_t findStart = 0;
 bool findShown = false;                // last state reported (loop() only)
@@ -384,13 +401,21 @@ void printLogFile(const char* path) {
   f.close();
 }
 
+// Asks loop() to start (with this position) or stop the simulated GPS. Safe from the BLE task.
+void setSimGps(bool on, double lat, double lon) {
+  portENTER_CRITICAL(&simMux);
+  simRequestOn = on;
+  if (on) { simRequestLat = lat; simRequestLon = lon; }
+  portEXIT_CRITICAL(&simMux);
+}
+
 // Commands typed into the serial monitor: log, clearlog, json on/off, gpsraw on/off.
 void handleSerialCommands() {
   static String command;
   while (Serial.available() > 0) {
     char c = Serial.read();
     if (c != '\n' && c != '\r') {
-      if (command.length() < 20) command += c;
+      if (command.length() < 40) command += c;
       continue;
     }
     if (command == "log") {
@@ -418,6 +443,12 @@ void handleSerialCommands() {
         free(list);
       }
       Serial.println("Removed " + String(count) + " paired device(s). Also remove the tracker on the phone/laptop.");
+    } else if (command.startsWith("sim ")) {
+      double lat, lon;
+      String argument = command.substring(4);
+      if (argument == "off") setSimGps(false, 0, 0);
+      else if (parsePoint(argument.c_str(), lat, lon)) setSimGps(true, lat, lon);
+      else Serial.println("Use: sim 33.6405,-117.8443  or  sim off");
     } else if (command == "json on") {
       jsonOut = true;
       Serial.println("JSON output on");
@@ -631,6 +662,8 @@ void parseGps(const String& text, uint32_t now) {
   if (utc.length() >= 6 && gpsNumber(utc))
     gpsTime = utc.substring(0, 2) + ":" + utc.substring(2, 4) + ":" + utc.substring(4, 6) + "Z";
 
+  if (simGps) return;  // demo: the simulated position wins over the real GPS
+
   int newSatellites = satellites;
   bool validFix;
   if (isGga) {
@@ -694,8 +727,8 @@ void readGps() {
 }
 
 String gpsStatus(uint32_t now) {
-  if (gpsPower == GPS_SLEEP) return "SLEEP";
-  if (gpsPower == GPS_NAP) return "NAP";
+  if (simGps) return "FIX";  // demo position (see DEMO_FAKE_GPS)
+  if (!gpsPowered) return "SLEEP";
   if (!gotByte || uint32_t(now - lastByte) > GPS_OFFLINE_MS) return "OFFLINE";
   if (!haveFix) return havePosition ? "LAST" : "NO FIX";
   if (uint32_t(now - lastFix) > GPS_STALE_MS) return "STALE";
@@ -1049,6 +1082,7 @@ class FindCallbacks : public BLECharacteristicCallbacks {
 //   {"type":"fence","phone":true,"rad":50}                      phone mode (extra)
 //   {"type":"fence","off":true}                                 no fence (extra)
 //   {"type":"alert","search":true}  /  {"type":"alert","search":false}   find-by-buzz on / off
+//   {"type":"sim","lat":33.6405,"lon":-117.8443}  /  {"type":"sim","off":true}   demo GPS (extra)
 class JsonCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
     char json[160], type[16], a[24], b[24], rad[16];
@@ -1065,6 +1099,15 @@ class JsonCallbacks : public BLECharacteristicCallbacks {
       } else if (jsonField(json, "lat", a, sizeof(a)) && jsonField(json, "lon", b, sizeof(b))) {
         snprintf(text, sizeof(text), "%s,%s,%s", a, b, rad);
         applyFenceText(text);
+      }
+    } else if (strcmp(type, "sim") == 0) {  // demo: simulated GPS position
+      double lat, lon;
+      char point[50];
+      if (jsonField(json, "off", a, sizeof(a)) && strcmp(a, "true") == 0) {
+        setSimGps(false, 0, 0);
+      } else if (jsonField(json, "lat", a, sizeof(a)) && jsonField(json, "lon", b, sizeof(b))) {
+        snprintf(point, sizeof(point), "%s,%s", a, b);
+        if (parsePoint(point, lat, lon)) setSimGps(true, lat, lon);
       }
     } else if (strcmp(type, "alert") == 0 && jsonField(json, "search", a, sizeof(a))) {
       if (strcmp(a, "true") == 0) setFindMode(true);
@@ -1459,6 +1502,30 @@ void publish(String status, const FenceView& fence, bool finding) {
 // 15. LOOP
 // =====================================================================================
 
+// Demo: picks up sim on/off requests, logs changes, and keeps the fake position "fresh".
+void updateSim(uint32_t now) {
+  portENTER_CRITICAL(&simMux);
+  bool on = simRequestOn;
+  double lat = simRequestLat, lon = simRequestLon;
+  portEXIT_CRITICAL(&simMux);
+
+  if (on && (!simGps || lat != simLat || lon != simLon)) {
+    logEvent("SIM GPS ON " + String(lat, 6) + "," + String(lon, 6) + " (demo, real GPS ignored)");
+  } else if (!on && simGps) {
+    haveFix = false;  // wait for a real fix again
+    logEvent("SIM GPS OFF (back to real GPS)");
+  }
+  simGps = on;
+  simLat = lat;
+  simLon = lon;
+  if (!simGps) return;
+  latitude = simLat;
+  longitude = simLon;
+  haveFix = true;
+  havePosition = true;
+  lastFix = now;
+}
+
 void loop() {
   delay(LOOP_REST_MS);
 
@@ -1469,6 +1536,7 @@ void loop() {
   updateGpsPower(now);
   handleSerialCommands();
   readGps();
+  updateSim(now);
 
   // Once a second: work out the state, check the fence and edge cases, publish.
   now = millis();
