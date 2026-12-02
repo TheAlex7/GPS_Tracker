@@ -41,20 +41,31 @@ Team: Alex Lopez, Areeba Rashid, Arthur Wei
 ## File structure
 
 ```
-gps-tracker/
+GPS_Tracker/
 ├── README.md
-├── firmware/
-│   ├── main.cpp            # all tracker firmware (see the header comment for a full overview)
-│   ├── geofence.h          # parseFence() and distanceMeters()
-│   └── iot_display.h       # OLED helpers and board pin numbers (IoTPins)
-├── nodered/
+├── platformio.ini
+├── slides.py
+├── src/
+│   ├── main.cpp            # tracker firmware and feature logic
+│   └── geofence.h          # parseFence() and distanceMeters()
+├── include/
+│   ├── iot_common.h
+│   ├── iot_display.h       # OLED helpers
+│   └── iot_pins.h          # board pin definitions
+├── test/test_main/
+│   └── test.cpp            # native geofence unit tests
+├── node-red/
 │   ├── ble_bridge.py       # Windows/macOS/Linux BLE <-> Node-RED bridge (Python + bleak)
-│   └── tracker_flow.json   # importable Node-RED flow: map, alerts, log, command buttons
+│   ├── tracker_flow.json   # importable Node-RED map and command flow
+│   └── reliability.py      # reliability CSV analysis
 └── docs/
-    └── Project_Progress_Report_Fall_2026.pdf
+    ├── architecture-decision-records.md
+    ├── test-plan.md
+    ├── runbook.md
+    └── bill-of-materials.md
 ```
 
-`main.cpp` is organized into numbered sections:
+`src/main.cpp` is organized into numbered sections:
 
 | # | Section | Contents |
 |---|---|---|
@@ -254,11 +265,11 @@ Node-RED can't use the built-in Bluetooth on Windows, so `ble_bridge.py` connect
 2. Run `pip install bleak`.
 3. Start Node-RED (`node-red`) and open http://localhost:1880.
 4. Go to **☰ → Manage palette → Install** and install `node-red-contrib-web-worldmap`.
-5. Go to **☰ → Import**, choose `nodered/tracker_flow.json`, then click **Import** and **Deploy**.
+5. Go to **☰ → Import**, choose `node-red/tracker_flow.json`, then click **Import** and **Deploy**.
 
 **Each session**
 1. Close nRF Connect, since only one BLE connection is allowed.
-2. Run `node-red` in one window and `python nodered/ble_bridge.py` in another.
+2. Run `node-red` in one window and `python node-red/ble_bridge.py` in another.
 3. Open http://localhost:1880/worldmap. You'll see the tracker marker, the fence circle, and red markers where the tracker left the fence.
 4. Use the inject buttons in the flow:
    - **Find ON/OFF**
@@ -269,6 +280,8 @@ Node-RED can't use the built-in Bluetooth on Windows, so `ble_bridge.py` connect
 5. Alerts, log lines and bridge messages appear in the debug sidebar (the bug icon).
 
 **Wired alternative:** with the tracker on USB, type `json on` and read the serial port with `node-red-node-serialport`. This needs no Python.
+
+For field troubleshooting and recovery procedures, see the [runbook](docs/runbook.md).
 
 Tip: if the map keeps moving, double-click the **Tracker map** node, set **Auto-pan** to false, and redeploy.
 
@@ -294,5 +307,12 @@ Tip: if the map keeps moving, double-click the **Tracker map** node, set **Auto-
 
 - **True ESP32 sleep isn't used.** Light sleep with an active BLE connection isn't practical in the Arduino core, and deep sleep would need the MPU6050 INT pin wired. Measured current will be higher than the 1.1 mA sleep figure in the power budget.
 - **The GPS module's power LED still draws a few mA** while the GPS sleeps. A MOSFET switch on the GPS supply would remove this.
-- **BLE pairing and encryption are not enabled yet.** See the STRIDE table in the progress report.
+- **Default BLE pairing is "Just Works".** Connections are encrypted and characteristic access is protected, but the pairing exchange itself has no passkey; static-passkey mode is available but may not complete on every host.
 - **Phone mode needs something to write the phone's position.** nRF Connect can only do this by hand.
+
+## Project documentation
+
+- [Architecture decision records](docs/architecture-decision-records.md)
+- [Test plan](docs/test-plan.md)
+- [Runbook](docs/runbook.md)
+- [Bill of materials](docs/bill-of-materials.md)
