@@ -1,7 +1,7 @@
 /*
  * =====================================================================================
  *  GPS Tracker firmware  -  CS244P Group 9
- *  ESP32 + GT-U7 GPS (NEO-6M compatible) + MPU6050 accelerometer + passive buzzer + OLED, talking BLE
+ *  ESP32 + GT-U7 GPS (NEO-6M compatible) + MPU6050 accelerometer + passive buzzer, talking BLE
  * =====================================================================================
  *
  * WHAT IT DOES
@@ -11,7 +11,8 @@
  *   - Find-by-buzz: the phone switches it on; the tracker buzzes and sends its position
  *     until switched off (or for at most 2 minutes).
  *   - Power saving: the MPU6050 watches for motion. After 30 s without motion the GPS is
- *     put to sleep and the last position is kept; the first motion wakes it.
+ *     put to sleep and the last position is kept; the first motion wakes it. While moving,
+ *     the GPS naps 10 s between fixes (longer while it can't get a fix).
  *   - Edge cases: buffer zone and 3-reading confirmation at the fence edge, minimum
  *     radius, "phone out of range" alert in phone mode, GPS-offline alert and restart,
  *     MPU6050 I2C bus recovery.
@@ -20,7 +21,7 @@
  *
  * WIRING
  *   GPS TX -> GPIO35, GPS RX <- GPIO33       MPU6050 SDA -> GPIO21, SCL -> GPIO22
- *   Buzzer -> GPIO27                         OLED + LED pins: see iot_display.h
+ *   Buzzer -> GPIO27                         Board LED: see iot_pins.h
  *
  * BLE CHARACTERISTICS  (service 71b12873-ad3c-4b5a-ad8a-f7139a8ef342; write values as text)
  *   UUID ends in  Access        Value
@@ -53,14 +54,15 @@
  *   FIX      live position                 STALE    last fix is more than 3 s old
  *   LAST     no fix now; last position     NO FIX   no position since power-up
  *   SLEEP    GPS off on purpose (still)    OFFLINE  no data from the GPS module
+ *   NAP      GPS off between fixes while moving
  *
  * SERIAL MONITOR (115200 baud) COMMANDS:  log | clearlog | json on | json off | gpsraw on | gpsraw off | sim lat,lon | sim off |
  *                                        clearbonds
  *
  * HOW THE CODE RUNS
- *   loop() does quick jobs on every pass (buzzer timing, motion, GPS power, reading GPS
- *   bytes, serial commands) and, once a second, works out the status and fence and
- *   publishes everything. BLE write callbacks run in a separate BLE task; the values
+ *   loop() rests 10 ms, then does quick jobs on every pass (buzzer timing, motion, GPS
+ *   power, reading GPS bytes, serial commands) and, once a second, works out the status
+ *   and fence and publishes everything. BLE write callbacks run in a separate BLE task; the values
  *   they share with loop() are guarded by portMUX critical sections. Only loop() and
  *   setup() write to the log or send notifications.
  */
@@ -73,7 +75,7 @@
 #include <Wire.h>
 #include <LittleFS.h>
 #include <esp_system.h>   // esp_reset_reason()
-#include "iot_display.h"  // OLED + board pins (IoTPins)
+#include "iot_pins.h"      // board pins (IoTPins)
 #include "geofence.h"     // parseFence(), distanceMeters()
 
 // =====================================================================================
@@ -81,8 +83,9 @@
 // =====================================================================================
 
 // ---- Pins ----
-#define GPS_RX_PIN 35            // ESP32 receives on this pin (wired to GPS TX)
-#define GPS_TX_PIN 33            // ESP32 sends on this pin (wired to GPS RX)
+// IoTPins names the GPS pins after the GPS side, so the ESP32 receives on GPS_TX and sends on GPS_RX.
+#define GPS_RX_PIN IoTPins::GPS_TX  // ESP32 receives on this pin (wired to GPS TX)
+#define GPS_TX_PIN IoTPins::GPS_RX  // ESP32 sends on this pin (wired to GPS RX)
 #define GPS_BAUD 9600
 #define MPU_SDA 21
 #define MPU_SCL 22
@@ -108,12 +111,19 @@
 #define MOTION_SAMPLE_MS 100     // read the accelerometer 10 times a second
 #define MOTION_THRESHOLD_G 0.08  // change from the resting reading that counts as motion
 #define STILL_TIMEOUT_MS 30000   // GPS sleeps after this long without motion
+#define GPS_NAP_MS 10000         // moving: the GPS naps this long between fixes
+#define GPS_NAP_MAX_MS 60000     // longest nap after repeated failed searches (e.g. indoors)
+#define GPS_SETTLE_FIXES 2       // fixes after each wake before one is trusted (the first are less accurate)
+#define GPS_MAX_SEARCH_MS 30000  // no usable fix this long: nap anyway. Keep >= ~30 s: with expired
+                                 //   satellite data the GPS needs about that long to fix at all
 #define GPS_SLEEP_METHOD 2       // 2 = stop GNSS: the module stays awake and always wakes again.
                                  // 1 = backup mode: lowest current, but a NEO-6M may then only
                                  //     wake on a reset or power cycle, not on serial data
 #define MPU_FAILS_BEFORE_RESET 5 // failed reads in a row before the sensor counts as lost
 #define MPU_RETRY_MS 2000        // while lost, try to recover it this often
 #define CPU_MHZ 80               // lowest clock that still runs BLE
+#define LOOP_REST_MS 10          // idle time per loop() pass: the CPU idles instead of spinning.
+                                 //   Keep it short: the GPS sends ~1 byte/ms into a 256-byte buffer
 
 // ---- BLE security ----
 #define BLE_SECURITY 1            // 1 = encrypted, pairing without a passkey ("Just Works"); nothing
@@ -127,6 +137,7 @@
 
 // ---- Geofence ----
 #define MIN_FENCE_RADIUS_M 20      // GPS wanders 3-10 m; smaller fences give false alerts
+                                   // Upper bound is MAX_FENCE_RADIUS_M in geofence.h (1000 m)
 #define FENCE_HYSTERESIS_M 10      // once outside, must be this far back inside to count
 #define FENCE_CONFIRM_READINGS 3   // readings in a row (1 per second) before the side changes
 #define OUTSIDE_ALERT_REPEATS 3    // the "outside" alert is sent this many times, 1 s apart
@@ -194,13 +205,27 @@ String gpsLine;                        // the NMEA sentence being received
 bool gotByte = false;                  // any byte from the GPS since power-up
 bool haveFix = false;                  // the latest sentence had a valid fix
 bool havePosition = false;             // we have had a position at least once
-bool gpsPowered = true;                // false while the GPS is asleep on purpose
 double latitude = 0, longitude = 0;    // last valid position, decimal degrees
 int satellites = -1;                   // -1 = not known yet
 String gpsTime = "--:--:--";           // UTC time from the last GPS sentence
 uint32_t lastByte = 0, lastFix = 0, lastWakeSend = 0;
 uint32_t gpsSleptAt = 0, bytesWhileAsleep = 0;  // to check the GPS really went to sleep
 bool gpsSleepWarned = false;
+
+// ---- GPS power ----
+// ON:    awake and sending sentences.
+// NAP:   moving: off between fixes for gpsNapMs, then switched on again.
+// SLEEP: not moving: off until the device moves again.
+enum GpsPower { GPS_ON, GPS_NAP, GPS_SLEEP };
+GpsPower gpsPower = GPS_ON;
+bool gpsHeard = false;                 // the GPS has sent something since it was last switched on
+uint32_t gpsOnAt = 0;                  // millis() when it was last switched on
+uint32_t gpsSearchStart = 0;           // last switch-on or last used fix, whichever is later
+uint32_t gpsNapMs = GPS_NAP_MS;        // length of the current nap
+int gpsFailedSearches = 0;             // failed searches in a row; each one doubles the next nap
+String lastFixUtc;                     // UTC time of the last counted fix
+int fixesSinceOn = 0;                  // distinct fixes since the GPS was last switched on
+int usedFixesSinceOn = 0;              // trusted fixes the once-a-second update has used since then
 
 // ---- Motion (MPU6050) ----
 bool mpuOk = false, mpuBaseSet = false;
@@ -222,6 +247,7 @@ uint32_t fenceVersion = 0;                           // +1 on every fence change
 enum FenceSide { SIDE_UNKNOWN, SIDE_INSIDE, SIDE_OUTSIDE };
 FenceSide fenceSide = SIDE_UNKNOWN;    // confirmed side of the fence
 int fencePending = 0;                  // readings in a row that disagree with fenceSide
+bool fenceConfirming = false;          // a crossing is waiting for more readings: the GPS stays on
 int alertRepeatsLeft = 0;              // "outside" alerts still to send
 uint32_t fenceSeenVersion = 0;         // last fence version loop() has acted on
 
@@ -247,7 +273,6 @@ uint32_t beepChange = 0;
 bool logOk = false;                    // LittleFS mounted
 bool jsonOut = false;                  // "json on" / "json off"
 bool gpsRaw = false;                   // "gpsraw on" / "gpsraw off": print every GPS sentence
-bool oledOk = false;
 String recentLog[LOG_RECENT_LINES];
 int recentNext = 0, recentCount = 0;
 uint32_t lastUpdate = 0;               // last once-a-second update
@@ -668,18 +693,23 @@ void parseGps(const String& text, uint32_t now) {
   haveFix = true;
   havePosition = true;
   lastFix = now;
+  if (utc != lastFixUtc) {  // GGA and RMC both report each fix; count it once
+    lastFixUtc = utc;
+    fixesSinceOn++;
+  }
 }
 
 // Collects GPS bytes into sentences and parses each complete one.
 void readGps() {
   while (gpsSerial.available() > 0) {
     char c = gpsSerial.read();
-    if (!gpsPowered) {
+    if (gpsPower != GPS_ON) {
       // Ignore it, but count anything sent well after the sleep command: a sleeping GPS is silent.
       if (uint32_t(millis() - gpsSleptAt) > 2000) bytesWhileAsleep++;
       continue;
     }
     gotByte = true;
+    gpsHeard = true;
     lastByte = millis();
     if (c == '$') {
       gpsLine = "$";
@@ -724,12 +754,15 @@ void ubxSend(uint8_t cls, uint8_t id, const uint8_t* payload, uint16_t len) {
 //   module stays awake and listening, so "start GNSS" always brings it back.
 // Method 1, UBX-RXM-PMREQ backup mode: lowest current, but on the NEO-6M generation it may only
 //   end with a reset, the EXTINT pin or a power cycle, so serial data may not wake it.
-void gpsSleep() {
+//   durationMs > 0 makes it wake by itself (used for naps); 0 = until woken.
+void gpsSleep(uint32_t durationMs) {
   if (GPS_SLEEP_METHOD == 2) {
     const uint8_t payload[4] = {0, 0, 0x08, 0};  // keep saved data (hot start); 0x08 = stop GNSS
     ubxSend(0x06, 0x04, payload, sizeof(payload));
   } else {
-    const uint8_t payload[8] = {0, 0, 0, 0, 0x02, 0, 0, 0};  // duration 0 = until woken; flags = backup
+    const uint8_t payload[8] = {(uint8_t)durationMs, (uint8_t)(durationMs >> 8),
+                                (uint8_t)(durationMs >> 16), (uint8_t)(durationMs >> 24),
+                                0x02, 0, 0, 0};  // flags = backup
     ubxSend(0x02, 0x41, payload, sizeof(payload));
   }
 }
@@ -742,32 +775,76 @@ void gpsWake() {
   }
 }
 
-// GPS off after STILL_TIMEOUT_MS without motion; back on at the first motion or in find mode.
+void gpsTurnOff(uint32_t now, GpsPower next, uint32_t durationMs) {
+  gpsSleep(durationMs);
+  gpsPower = next;
+  gpsSleptAt = now;
+  bytesWhileAsleep = 0;
+  gpsSleepWarned = false;
+  haveFix = false;  // the next live coordinates must come from a fresh fix
+  gpsLine = "";
+}
+
+void gpsTurnOn(uint32_t now) {
+  gpsWake();
+  gpsPower = GPS_ON;
+  gpsHeard = false;
+  haveFix = false;
+  gpsOnAt = now;
+  gpsSearchStart = now;
+  lastByte = now;   // give it time to start talking before calling it OFFLINE
+  lastWakeSend = now;
+  fixesSinceOn = 0;
+  usedFixesSinceOn = 0;
+}
+
+// A fix is trusted once the GPS has had GPS_SETTLE_FIXES fixes since it was switched on.
+bool gpsSettled() {
+  return fixesSinceOn >= GPS_SETTLE_FIXES;
+}
+
+// Just switched on and still looking for a trusted fix.
+bool gpsStarting(uint32_t now) {
+  return gpsPower == GPS_ON && !gpsSettled() && uint32_t(now - gpsOnAt) <= GPS_MAX_SEARCH_MS;
+}
+
+// Called once a second: a trusted fix lets the GPS nap again (see updateGpsPower).
+void noteGpsReading(uint32_t now, const String& status) {
+  if (status != "FIX" || !gpsSettled()) return;
+  usedFixesSinceOn++;
+  gpsSearchStart = now;
+}
+
+// Not moving: SLEEP until motion. Moving: one trusted fix, then NAP for GPS_NAP_MS. Find mode
+// keeps the GPS on, and so does a fence crossing being confirmed, so it is confirmed in seconds
+// instead of over several naps.
 void updateGpsPower(uint32_t now) {
   bool finding = findActive();
   bool still = uint32_t(now - lastMotion) > STILL_TIMEOUT_MS;
-  if (gpsPowered && still && !finding) {
-    gpsSleep();
-    gpsPowered = false;
-    gpsSleptAt = now;
-    bytesWhileAsleep = 0;
-    gpsSleepWarned = false;
-    haveFix = false;  // the next live coordinates must come from a fresh fix
-    gpsLine = "";
-    logEvent("GPS OFF (no motion)");
-  } else if (!gpsPowered && (!still || finding)) {
-    gpsWake();
-    gpsPowered = true;
-    haveFix = false;
-    lastByte = now;   // give it time to start talking before calling it OFFLINE
-    lastWakeSend = now;
+  if (gpsPower == GPS_ON && gpsHeard) {  // a sleep command sent while it is starting up can be lost
+    bool searchFailed = uint32_t(now - gpsSearchStart) > GPS_MAX_SEARCH_MS;
+    if (still && !finding) {
+      gpsTurnOff(now, GPS_SLEEP, 0);
+      logEvent("GPS OFF (no motion)");
+    } else if (!finding && (searchFailed || (usedFixesSinceOn > 0 && !fenceConfirming))) {
+      // Naps after failed searches: 20 s, 40 s, then GPS_NAP_MAX_MS; back to GPS_NAP_MS on a fix.
+      if (!searchFailed) gpsFailedSearches = 0;
+      else if (gpsFailedSearches < 3) gpsFailedSearches++;
+      gpsNapMs = min((uint32_t)GPS_NAP_MS << gpsFailedSearches, (uint32_t)GPS_NAP_MAX_MS);
+      gpsTurnOff(now, GPS_NAP, gpsNapMs);
+    }
+  } else if (gpsPower == GPS_NAP && (finding || uint32_t(now - gpsSleptAt) >= gpsNapMs)) {
+    gpsTurnOn(now);
+  } else if (gpsPower == GPS_SLEEP && (!still || finding)) {
+    gpsTurnOn(now);
     logEvent(finding ? "GPS ON (find mode)" : "GPS ON (motion)");
-  } else if (!gpsPowered && GPS_SLEEP_METHOD == 1 && !gpsSleepWarned && bytesWhileAsleep > 100) {
+  } else if (gpsPower == GPS_SLEEP && GPS_SLEEP_METHOD == 1 && !gpsSleepWarned && bytesWhileAsleep > 100) {
     // Still sending NMEA after the sleep command: this module ignored it (or woke straight up).
     gpsSleepWarned = true;
     logEvent("WARNING: GPS still sending while asleep - it ignored the sleep command. "
              "Try GPS_SLEEP_METHOD 2");
-  } else if (gpsPowered && uint32_t(now - lastByte) > 2000 && uint32_t(now - lastWakeSend) > 1000) {
+  }
+  if (gpsPower == GPS_ON && uint32_t(now - lastByte) > 2000 && uint32_t(now - lastWakeSend) > 1000) {
     gpsWake();   // silent while it should be on: nudge it again in case it is still asleep
     lastWakeSend = now;
   }
@@ -815,6 +892,9 @@ bool mpuBegin() {
   if (!mpuWrite(0x6B, 0x00)) return false;  // PWR_MGMT_1: wake up (it starts asleep)
   mpuWrite(0x1C, 0x00);                     // ACCEL_CONFIG: +-2 g
   mpuWrite(0x1A, 0x03);                     // CONFIG: ~44 Hz low-pass to smooth vibration
+  // Low power: gyro off, accelerometer wakes at 20 Hz (must stay faster than MOTION_SAMPLE_MS).
+  mpuWrite(0x6C, 0x87);                     // PWR_MGMT_2: LP_WAKE_CTRL = 20 Hz, gyro X/Y/Z standby
+  mpuWrite(0x6B, 0x28);                     // PWR_MGMT_1: CYCLE on, temperature sensor off
   return true;
 }
 
@@ -915,7 +995,8 @@ class LedCallbacks : public BLECharacteristicCallbacks {
 };
 
 // Fence: "lat,lon,radius" (custom centre), "PHONE,radius" (centre follows the phone) or "OFF".
-// Invalid values, or a radius under MIN_FENCE_RADIUS_M, leave the fence unchanged.
+// Invalid values, a radius under MIN_FENCE_RADIUS_M, or a radius over MAX_FENCE_RADIUS_M
+// leave the fence unchanged.
 // Applies a fence written as text. Used by both the Fence and the JSON characteristic.
 bool applyFenceText(const char* text) {
   double lat, lon, radius = 0;
@@ -1129,8 +1210,12 @@ void setupBle() {
   BLEAdvertising* adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(SERVICE_UUID);
   adv->setScanResponse(true);
-  adv->setMinPreferred(0x06);  // connection-interval hints that help iPhones connect
+  // Advertise every 0.5-1 s instead of the library's 20-40 ms (units of 0.625 ms).
+  adv->setMinInterval(800);
+  adv->setMaxInterval(1600);
+  // Connection-interval hints that help iPhones connect: 22.5-80 ms (units of 1.25 ms).
   adv->setMinPreferred(0x12);
+  adv->setMaxPreferred(0x40);
   BLEDevice::startAdvertising();
 }
 
@@ -1140,8 +1225,6 @@ void setup() {
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   gpsLine.reserve(121);
 
-  SPI.begin(IoTPins::SPI_SCK, -1, IoTPins::SPI_MOSI, IoTPins::OLED_CS);
-  oledOk = iotInitDisplay();
   pinMode(IoTPins::LED_1, OUTPUT);
   digitalWrite(IoTPins::LED_1, LOW);
   buzzerBegin();
@@ -1182,34 +1265,38 @@ bool reportFindMode() {
 }
 
 // Decides the side of the fence and sends crossing alerts. Returns e.g. "INSIDE 12m".
-String judgeFence(double distance, double radius) {
-  // Buffer zone: once outside, the device must come FENCE_HYSTERESIS_M back inside the
-  // radius to count as inside, so GPS wander at the edge doesn't flip it back and forth.
-  bool inside = fenceSide == SIDE_OUTSIDE ? distance < max(0.0, radius - FENCE_HYSTERESIS_M)
-                                          : distance <= radius;
-  FenceSide reading = inside ? SIDE_INSIDE : SIDE_OUTSIDE;
+// countable = false: the position is old (the GPS is napping or starting up), so it is only
+// shown and can't change the side.
+String judgeFence(double distance, double radius, bool countable) {
+  if (countable) {
+    // Buffer zone: once outside, the device must come FENCE_HYSTERESIS_M back inside the
+    // radius to count as inside, so GPS wander at the edge doesn't flip it back and forth.
+    bool inside = fenceSide == SIDE_OUTSIDE ? distance < max(0.0, radius - FENCE_HYSTERESIS_M)
+                                            : distance <= radius;
+    FenceSide reading = inside ? SIDE_INSIDE : SIDE_OUTSIDE;
 
-  // A change only counts after FENCE_CONFIRM_READINGS readings in a row agree, so one GPS
-  // jump doesn't cause an alert. The first reading against a new fence counts straight away.
-  FenceSide side = fenceSide;
-  if (side == SIDE_UNKNOWN) side = reading;
-  else if (reading != side) {
-    if (++fencePending >= FENCE_CONFIRM_READINGS) side = reading;
-  } else {
-    fencePending = 0;
-  }
-
-  // Crossing: "outside" is alerted OUTSIDE_ALERT_REPEATS times (1 per second), "back inside" once.
-  if (side != fenceSide) {
-    fencePending = 0;
-    if (side == SIDE_INSIDE) {
-      alertRepeatsLeft = 0;          // cancel outside alerts still pending
-      if (fenceSide != SIDE_UNKNOWN)  // no alert for "inside" on the first reading
-        sendAlert("BACK INSIDE " + String(distance, 0) + "m", "enter");
+    // A change only counts after FENCE_CONFIRM_READINGS readings in a row agree, so one GPS
+    // jump doesn't cause an alert. The first reading against a new fence counts straight away.
+    FenceSide side = fenceSide;
+    if (side == SIDE_UNKNOWN) side = reading;
+    else if (reading != side) {
+      if (++fencePending >= FENCE_CONFIRM_READINGS) side = reading;
     } else {
-      alertRepeatsLeft = OUTSIDE_ALERT_REPEATS;
+      fencePending = 0;
     }
-    fenceSide = side;
+
+    // Crossing: "outside" is alerted OUTSIDE_ALERT_REPEATS times (1 per second), "back inside" once.
+    if (side != fenceSide) {
+      fencePending = 0;
+      if (side == SIDE_INSIDE) {
+        alertRepeatsLeft = 0;          // cancel outside alerts still pending
+        if (fenceSide != SIDE_UNKNOWN)  // no alert for "inside" on the first reading
+          sendAlert("BACK INSIDE " + String(distance, 0) + "m", "enter");
+      } else {
+        alertRepeatsLeft = OUTSIDE_ALERT_REPEATS;
+      }
+      fenceSide = side;
+    }
   }
   if (alertRepeatsLeft > 0) {
     int number = OUTSIDE_ALERT_REPEATS - alertRepeatsLeft + 1;
@@ -1218,7 +1305,7 @@ String judgeFence(double distance, double radius) {
     sendAlert("ALERT: OUTSIDE FENCE " + String(distance, 0) + "m (" + String(number) + "/" +
               String(OUTSIDE_ALERT_REPEATS) + ")", "exit");
   }
-  return String(side == SIDE_INSIDE ? "INSIDE " : "OUTSIDE ") + String(distance, 0) + "m";
+  return String(fenceSide == SIDE_INSIDE ? "INSIDE " : "OUTSIDE ") + String(distance, 0) + "m";
 }
 
 // Takes a consistent copy of the fence settings and checks the current position against them.
@@ -1252,13 +1339,18 @@ FenceView updateFence(const String& status) {
 
   bool phoneFresh = phoneSet && uint32_t(millis() - phoneTime) <= PHONE_POS_MAX_AGE_MS;
   view.centreKnown = view.mode == FENCE_CUSTOM || (view.mode == FENCE_PHONE && phoneFresh);
-  // While the GPS sleeps the device hasn't moved, so its last position still counts.
-  bool positionUsable = status == "FIX" || (status == "SLEEP" && havePosition);
+  // Readings that may change the side: a fresh fix after the GPS has settled, or the last
+  // position while the GPS sleeps (the device hasn't moved). While the GPS naps or is starting
+  // up, the last position is only shown, so one old position can't confirm a crossing.
+  bool countable = (status == "FIX" && gpsSettled()) || (status == "SLEEP" && havePosition);
+  bool showLast = havePosition && fenceSide != SIDE_UNKNOWN &&
+                  (status == "NAP" || gpsStarting(millis()));
 
   if (view.mode == FENCE_OFF) view.text = "NOT SET";
   else if (!view.centreKnown) view.text = "NO PHONE POS";
-  else if (!positionUsable) view.text = "NO FIX";
-  else view.text = judgeFence(distanceMeters(view.lat, view.lon, latitude, longitude), view.radius);
+  else if (!countable && !showLast) view.text = "NO FIX";
+  else view.text = judgeFence(distanceMeters(view.lat, view.lon, latitude, longitude), view.radius, countable);
+  fenceConfirming = view.centreKnown && fencePending > 0;
   return view;
 }
 
@@ -1332,7 +1424,7 @@ void checkGpsOffline(uint32_t now, const String& status) {
   }
 }
 
-// Sends this second's state everywhere: serial, JSON, OLED and BLE.
+// Sends this second's state everywhere: serial, JSON and BLE.
 void publish(String status, const FenceView& fence, bool finding) {
   // Sequence number + uptime, notified first so a receiver can tag this second's messages
   // and count any it missed (e.g. during the 72-hour reliability test).
@@ -1378,10 +1470,6 @@ void publish(String status, const FenceView& fence, bool finding) {
   String lat = havePosition ? String(latitude, 6) : String("--");
   String lon = havePosition ? String(longitude, 6) : String("--");
   status += " SATS:" + (satellites < 0 ? String("?") : String(satellites));
-
-  if (oledOk)
-    iotDisplayLines(String(bleConnected ? "BLE ok " : "BLE wait ") + fence.text,
-                    status + (finding ? " FIND" : ""), "Lat: " + lat, "Lon: " + lon);
 
   latChar->setValue(lat.c_str());
   lonChar->setValue(lon.c_str());
@@ -1439,6 +1527,8 @@ void updateSim(uint32_t now) {
 }
 
 void loop() {
+  delay(LOOP_REST_MS);
+
   // Every pass: jobs that need tight timing or must not miss data.
   uint32_t now = millis();
   updateBuzzer(now);
@@ -1454,6 +1544,7 @@ void loop() {
   lastUpdate = now;
 
   String status = gpsStatus(now);
+  noteGpsReading(now, status);
   bool finding = reportFindMode();
   FenceView fence = updateFence(status);
   checkConnection(now, fence.mode);
